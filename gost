@@ -1,0 +1,172 @@
+cat << 'EOF' > gost_ws.sh
+#!/bin/bash
+set -e
+
+GOST_VER="3.0.0"
+CONF_DIR="/etc/gost"
+CONF_FILE="$CONF_DIR/config.yaml"
+SERVICE_FILE="/etc/systemd/system/gost.service"
+
+install_gost() {
+    if command -v gost &>/dev/null; then
+        echo "[信息] GOST 已安装，跳过下载。"
+        return
+    fi
+
+    ARCH=$(uname -m)
+    case $ARCH in
+        x86_64)  GOST_ARCH="amd64" ;;
+        aarch64) GOST_ARCH="arm64" ;;
+        *) echo "[错误] 不支持的架构: $ARCH"; exit 1 ;;
+    esac
+
+    echo "[信息] 正在下载 GOST v${GOST_VER} (${GOST_ARCH})..."
+    URL="https://github.com/go-gost/gost/releases/download/v${GOST_VER}/gost_${GOST_VER}_linux_${GOST_ARCH}.tar.gz"
+    curl -fSL "$URL" -o /tmp/gost.tar.gz
+    tar -zxf /tmp/gost.tar.gz -C /tmp gost
+    sudo mv /tmp/gost /usr/local/bin/gost
+    sudo chmod +x /usr/local/bin/gost
+    rm -f /tmp/gost.tar.gz
+    echo "[成功] GOST 安装完成。"
+}
+
+setup_systemd() {
+    sudo tee "$SERVICE_FILE" > /dev/null <<SYSTEMD
+[Unit]
+Description=GOST v3 Service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/gost -C ${CONF_FILE}
+Restart=always
+RestartSec=3
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target
+SYSTEMD
+
+    sudo systemctl daemon-reload
+    sudo systemctl enable gost
+    sudo systemctl restart gost
+    echo "[成功] GOST 服务已启动并设为开机自启。"
+}
+
+config_exit() {
+    read -p "请输入落地端 WS 监听端口 [默认 8443]: " WS_PORT
+    WS_PORT=${WS_PORT:-8443}
+    read -p "请输入 WS 路径 [默认 /ws]: " WS_PATH
+    WS_PATH=${WS_PATH:-/ws}
+
+    sudo mkdir -p "$CONF_DIR"
+    sudo tee "$CONF_FILE" > /dev/null <<YAML
+services:
+  - name: ws-exit
+    addr: ":${WS_PORT}"
+    handler:
+      type: relay
+    listener:
+      type: ws
+      metadata:
+        path: "${WS_PATH}"
+YAML
+    setup_systemd
+    echo "------------------------------------------------"
+    echo "落地端配置完成！请放行本机 TCP 端口: ${WS_PORT}"
+    echo "WS 路径: ${WS_PATH}"
+    echo "------------------------------------------------"
+}
+
+config_relay() {
+    read -p "请输入落地端公网 IP: " EXIT_IP
+    [ -z "$EXIT_IP" ] && echo "[错误] 落地端 IP 不能为空" && exit 1
+
+    read -p "请输入落地端 WS 端口 [默认 8443]: " WS_PORT
+    WS_PORT=${WS_PORT:-8443}
+    read -p "请输入 WS 路径 [默认 /ws]: " WS_PATH
+    WS_PATH=${WS_PATH:-/ws}
+
+    read -p "请输入起始端口 [默认 35001]: " START_PORT
+    START_PORT=${START_PORT:-35001}
+    read -p "请输入结束端口 [默认 35025]: " END_PORT
+    END_PORT=${END_PORT:-35025}
+
+    sudo mkdir -p "$CONF_DIR"
+    sudo tee "$CONF_FILE" > /dev/null <<YAML
+chains:
+  - name: chain-ws
+    hops:
+      - name: hop-0
+        nodes:
+          - name: node-0
+            addr: "${EXIT_IP}:${WS_PORT}"
+            connector:
+              type: relay
+            dialer:
+              type: ws
+              metadata:
+                path: "${WS_PATH}"
+
+services:
+YAML
+
+    for ((p=START_PORT; p<=END_PORT; p++)); do
+        sudo tee -a "$CONF_FILE" > /dev/null <<YAML
+  - name: tcp-${p}
+    addr: ":${p}"
+    handler:
+      type: tcp
+      chain: chain-ws
+    listener:
+      type: tcp
+    forwarder:
+      nodes:
+        - name: target-${p}
+          addr: "127.0.0.1:${p}"
+  - name: udp-${p}
+    addr: ":${p}"
+    handler:
+      type: udp
+      chain: chain-ws
+    listener:
+      type: udp
+    forwarder:
+      nodes:
+        - name: target-${p}
+          addr: "127.0.0.1:${p}"
+YAML
+    done
+
+    setup_systemd
+    echo "------------------------------------------------"
+    echo "中转端配置完成！已映射端口段: ${START_PORT}-${END_PORT} (TCP+UDP)"
+    echo "转发目标: ${EXIT_IP}:${WS_PORT} (路径 ${WS_PATH}) -> 落地本机 ${START_PORT}-${END_PORT}"
+    echo "请在中转端防火墙放行端口段: ${START_PORT}-${END_PORT}"
+    echo "------------------------------------------------"
+}
+
+echo "====== GOST v3 + WS 批量端口转发一键脚本 ======"
+echo "1. 配置 落地端 (甲骨文服务器 - 接收 WS 流量)"
+echo "2. 配置 中转端 (入口服务器 - 批量转发端口段)"
+echo "3. 查看 GOST 运行状态"
+echo "4. 卸载 GOST"
+read -p "请选择 [1-4]: " CHOICE
+
+case $CHOICE in
+    1) install_gost && config_exit ;;
+    2) install_gost && config_relay ;;
+    3) sudo systemctl status gost --no-pager ;;
+    4)
+        sudo systemctl stop gost 2>/dev/null || true
+        sudo systemctl disable gost 2>/dev/null || true
+        sudo rm -rf "$SERVICE_FILE" "$CONF_DIR" /usr/local/bin/gost
+        sudo systemctl daemon-reload
+        echo "[成功] GOST 已彻底卸载。"
+        ;;
+    *) echo "无效选项"; exit 1 ;;
+esac
+EOF
+chmod +x gost_ws.sh
+./gost_ws.sh
